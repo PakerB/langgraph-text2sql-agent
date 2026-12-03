@@ -223,7 +223,7 @@ The three strategies are independent and can run in parallel.
 |---|---|---|
 | v1 | One agent run with an enriched schema and an execution check | 77–80% |
 | v2 | Three strategies and CHESS-style unit-test selection | 86.1% |
-| Current | Elimination by decided points instead of voting, plus the specification, the data checks and the decider | 89.6% |
+| v3 (current) | Elimination by decided points instead of voting, plus the specification, the data checks and the decider | 89.6% |
 
 - v2 broke ties by votes and by strategy order, and its candidate pool was chosen on the same dev set.
 - These versions differ in many ways at once, so their dev scores are not one-factor comparisons.
