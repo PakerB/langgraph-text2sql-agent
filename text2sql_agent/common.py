@@ -1,4 +1,6 @@
 """Shared configuration and helpers: paths, limits, safe SQL execution, SQL extraction, model setup."""
+from . import no_langsmith  # noqa: F401  (must come before any langchain import)
+import contextvars
 import json
 import os
 import re
@@ -21,10 +23,10 @@ MAX_ROWS = 20              # rows returned by run_sql
 MAX_CELL_CHARS = 100       # characters per cell returned by run_sql
 TOOL_TIMEOUT_S = 10        # exploration queries
 FINAL_TIMEOUT_S = 30       # final SQL check and evaluation (slowest gold query takes ~12 s)
-MAX_TOOL_CALLS = 6         # tool calls per question
+MAX_TOOL_CALLS = 8         # tool calls per question
 MAX_REVISIONS = 3          # revision rounds after the final-SQL check
 
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_MODEL = "deepseek-flash"   # DeepSeek-V4.1-Flash; every reported number uses it
 
 
 def db_path(db_id: str) -> Path:
@@ -137,11 +139,46 @@ def is_busy_error(e: Exception) -> bool:
     return any(s in text for s in ("503", "500 ", "UNAVAILABLE", "INTERNAL", "Timeout", "timed out", "Connection"))
 
 
+# Call trace: a step that wants every model call recorded (the selection step, per question) opens a sink with
+# call_trace_start(); invoke_with_retry appends to it. Generation does not open one (traces.jsonl already holds the
+# whole conversation), so long prompts are not stored twice.
+_CALL_TRACE = contextvars.ContextVar("call_trace", default=None)
+
+
+def call_trace_start():
+    _CALL_TRACE.set([])
+
+
+def call_trace_take() -> list:
+    calls = _CALL_TRACE.get() or []
+    _CALL_TRACE.set(None)
+    return calls
+
+
+def _record_call(messages, reply, seconds, retries):
+    sink = _CALL_TRACE.get()
+    if sink is None:
+        return
+    last = messages[-1] if messages else None
+    u = getattr(reply, "usage_metadata", None) or {}
+    sink.append({
+        "seconds": round(seconds, 2), "retries": retries, "n_input_messages": len(messages),
+        # last input message: the whole prompt for a one-prompt call, the new tool result inside a tool loop
+        "input_last": {"role": getattr(last, "type", None), "content": message_text(last.content) if last else None},
+        "reply": message_text(reply.content),
+        "reply_tool_calls": [{"name": t["name"], "args": t["args"]} for t in (getattr(reply, "tool_calls", None) or [])],
+        "reasoning": (getattr(reply, "additional_kwargs", None) or {}).get("reasoning_content"),
+        "input_tokens": u.get("input_tokens", 0), "output_tokens": u.get("output_tokens", 0)})
+
+
 def invoke_with_retry(llm, messages, tries: int = 6, wait_s: float = 20):
-    """Retry only the failed model call on transient errors; re-raise anything else (e.g. 429)."""
+    """Retry only the failed model call on transient errors; re-raise anything else (e.g. 402, 429)."""
     for i in range(tries):
         try:
-            return llm.invoke(messages)
+            t0 = time.time()
+            reply = llm.invoke(messages)
+            _record_call(messages, reply, time.time() - t0, i)
+            return reply
         except Exception as e:  # noqa: BLE001
             if not is_busy_error(e) or i == tries - 1:
                 raise
@@ -152,19 +189,59 @@ def invoke_with_retry(llm, messages, tries: int = 6, wait_s: float = 20):
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
 
+_THINKING_CLS = None
+
+
+def _thinking_class():
+    """ChatOpenAI subclass that keeps DeepSeek's reasoning_content across tool-calling turns.
+
+    In thinking mode every DeepSeek reply carries reasoning_content. When such a reply calls a tool, later calls must
+    send that reasoning_content back inside the old assistant message, or the API answers 400. langchain-openai drops
+    the field in both directions, so the subclass
+      - on receive: stores reasoning_content in AIMessage.additional_kwargs;
+      - on send: puts it back into the matching assistant message of the payload.
+    """
+    global _THINKING_CLS
+    if _THINKING_CLS is not None:
+        return _THINKING_CLS
+    from langchain_core.messages import AIMessage
+    from langchain_openai import ChatOpenAI
+
+    class ChatDeepSeekThinking(ChatOpenAI):
+        def _create_chat_result(self, response, generation_info=None):
+            result = super()._create_chat_result(response, generation_info)
+            rd = response if isinstance(response, dict) else response.model_dump()
+            for gen, choice in zip(result.generations, rd.get("choices") or []):
+                rc = (choice.get("message") or {}).get("reasoning_content")
+                if rc:
+                    gen.message.additional_kwargs["reasoning_content"] = rc
+            return result
+
+        def _get_request_payload(self, input_, *, stop=None, **kwargs):
+            payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+            messages = self._convert_input(input_).to_messages()
+            for m, d in zip(messages, payload.get("messages", [])):
+                if isinstance(m, AIMessage) and m.additional_kwargs.get("reasoning_content"):
+                    d["reasoning_content"] = m.additional_kwargs["reasoning_content"]
+            return payload
+
+    _THINKING_CLS = ChatDeepSeekThinking
+    return _THINKING_CLS
+
+
 def make_llm(model: str, thinking: bool = False):
     """Create the chat model from its name.
 
-    - "deepseek-*": OpenAI-compatible API, non-thinking mode by default. Thinking mode cannot be used
-      with tool calls here: the API then requires the previous turns' reasoning_content to be sent back,
-      which langchain-openai drops. thinking=True is used only for single calls without tools
-      (the thinking baseline and the unit-test selector). No per-minute limit, so no rate limiter.
-    - otherwise Gemini via langchain-google-genai. The native client is required for tool calling:
+    - "deepseek-*": OpenAI-compatible API. thinking=False for SQL generation; thinking=True for the specification
+      and the decider (it uses the subclass above, so thinking also works with tool calls).
+      No per-minute limit, so no rate limiter.
+    - otherwise Gemini via langchain-google-genai (thinking is ignored). The native client is required for tool calling:
       Gemini returns a thought signature with each function call that must be sent back on the next turn.
     """
     if model.startswith("deepseek"):
         from langchain_openai import ChatOpenAI
-        return ChatOpenAI(
+        cls = _thinking_class() if thinking else ChatOpenAI
+        return cls(
             model=model,
             api_key=load_env_key("DEEPSEEK_API_KEY"),
             base_url=DEEPSEEK_BASE_URL,
