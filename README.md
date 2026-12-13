@@ -2,7 +2,9 @@
 
 A text-to-SQL agent built with [LangGraph](https://github.com/langchain-ai/langgraph) and evaluated on **BIRD Mini-Dev (2026 update, SQLite)**: 500 questions over 11 real-world databases, scored by execution accuracy (EX).
 
-**85.9% EX (275/320) on 320 held-out questions** with DeepSeek-V4.1-Flash. All design work used the other 180 questions; the 320 test questions were run once, after the system was frozen.
+Results on the 320 test questions with DeepSeek-V4.1-Flash (all design work used the other 180 questions):
+- **v4 (lean configuration): 82.8% EX (265/320)** vs 70.6% for the official single-call BIRD baseline run with the same model, at about 3.5× its API cost. One specification and one generation strategy, with cost measured from the logged tokens.
+- **v3 (full system): 85.9% EX (275/320)** with three strategies and a selection step. Its cost was not logged with cache hits.
 
 The system follows one rule throughout: **code proves, the model decides.**
 - Code runs queries on the real data and reports facts ("these two readings give different results", "this join repeats rows").
@@ -11,7 +13,23 @@ The system follows one rule throughout: **code proves, the model decides.**
 
 ## Results
 
-### Held-out test set (320 questions, run once)
+### Test set (320 questions)
+
+| System | EX | Cost per question (peak price) |
+|---|---|---|
+| Official BIRD baseline, single call, no thinking | 165/320 = 51.6% | $0.0010 |
+| Official BIRD baseline, single call, thinking | 226/320 = 70.6% | $0.0050–0.0057 ¹ |
+| v4 lean, reasoning off in every step | 229/320 = 71.6% | $0.0057 |
+| **v4 lean** (specification + `direct`) | **265/320 = 82.8%** | **$0.0180** |
+| **v3 full system** (3 strategies + selection) | **275/320 = 85.9%** | about $0.019–0.049 ² |
+
+- Prices are DeepSeek-V4.1-Flash peak prices per million tokens: $0.006 for cache-hit input, $0.30 for other input, $1.20 for output (thinking included). Off-peak prices are half. Cost = logged tokens × these prices.
+- ¹ This run did not log cache hits, so the range goes from "all input hit the cache" to "none did".
+- ² From the v3 token counts in [Cost and latency](#cost-and-latency), with the same all-hit / no-hit range.
+- **Same conditions per pair.** v4 lean vs the thinking baseline (+12.2 points) and v4 with reasoning off vs the non-thinking baseline (+20.0 points) each compare runs with the same thinking setting.
+- **Test-set use.** v3 was frozen on dev and run once on test. The v4 configuration was also chosen on dev only (157/180) and run once on test, but the test set had already been used for v3 and the baselines, so it is not untouched for v4.
+
+#### v3 by strategy
 
 | | EX |
 |---|---|
@@ -55,7 +73,9 @@ Each row adds one component to the row above. Every system was run in full on th
 
   The questions where candidates disagreed were also used to design the checks, so this gain may be optimistic.
 
-The test score (85.9%) is 2–4 points below dev. This is expected when every design choice was made on dev.
+**v4 lean on dev:** 157/180 = 87.2% at $0.0166 per question (specification with `--lean-spec --checks-v2 --follow-given`, then the `direct` strategy only, no selection).
+
+Both test scores are below dev: v3 85.9% vs 89.6%, v4 82.8% vs 87.2%. This is expected when every design choice was made on dev.
 
 ## How it works
 
@@ -159,6 +179,16 @@ Each strategy is a LangGraph agent: `prepare_prompt → agent ⇄ tools → chec
 - **Output:** for each point, the options that do what the question asks, plus the sentence of the question or evidence that settles it, copied verbatim.
 - **Quote check:** code checks the quote. A point without a valid quote counts as undecided, and the default applies.
 
+### v4: the lean configuration
+
+v4 reuses the components above with opt-in flags on `spec.py` (all off by default, so v3 runs reproduce unchanged), and runs only the `direct` strategy, so there is no selection step.
+
+- **`--lean-spec`:** a shorter specification format, at most two rounds of `run_sql` calls, and when a check fails the model repairs only the failing items instead of rewriting the whole specification.
+- **`--checks-v2`:** keeps the quote check (quotes appear verbatim in the question or evidence), fixes the column and value checks that raised false alarms (aliases, expressions, `rowid`, `IN` lists, comparisons), and drops the rank checks, which were found to be false alarms on the dev logs.
+- **`--follow-given`:** column descriptions and value meanings from the schema count as given information, like the question and evidence. Each decision is either *settled* or a *guess* (there are no open decisions), and the SQL step follows the guesses.
+
+Before these changes, about 84% of the cost of specification + `direct` was the specification, most of it the model's output.
+
 ### [3] Selection: what differs, why, and what the question says
 
 1. **Group.** Run the three candidates and group them by result set, compared as the BIRD scorer compares them.
@@ -201,6 +231,8 @@ Averages per question on the 320-question test run (DeepSeek-V4.1-Flash):
 
 The three strategies are independent and can run in parallel.
 
+**v4 lean** on the same 320 questions: **$0.0180 per question** at peak price, computed from the logged tokens with cache hits. The whole run cost $2.87 at off-peak price. With reasoning off in every step, the cost is $0.0057 per question ($0.0041 specification, $0.0016 generation and decider).
+
 ## Limitations
 
 - **One model.** All numbers are for DeepSeek-V4.1-Flash. No other model was tested with this system.
@@ -223,7 +255,8 @@ The three strategies are independent and can run in parallel.
 |---|---|---|
 | v1 | One agent run with an enriched schema and an execution check | 77–80% |
 | v2 | Three strategies and CHESS-style unit-test selection | 86.1% |
-| v3 (current) | Elimination by decided points instead of voting, plus the specification, the data checks and the decider | 89.6% |
+| v3 (default) | Elimination by decided points instead of voting, plus the specification, the data checks and the decider | 89.6% |
+| v4 (lean, opt-in flags) | Shorter specification with fewer, corrected checks, settled/guess decisions, one strategy, no selection; cost measured with cache hits | 87.2% |
 
 - v2 broke ties by votes and by strategy order, and its candidate pool was chosen on the same dev set.
 - These versions differ in many ways at once, so their dev scores are not one-factor comparisons.
@@ -261,10 +294,21 @@ python -m text2sql_agent.selection agent_direct_spec__deepseek-flash agent_grain
 python -m text2sql_agent.evaluate runs/selection_dev__deepseek-flash
 ```
 
+v4 lean configuration:
+
+```bash
+SPEC=runs/spec_lean_dev__deepseek-flash
+python -m text2sql_agent.spec --ids "$IDS" --out "$SPEC" --workers 8 --lean-spec --checks-v2 --follow-given
+python -m text2sql_agent.run --mode agent --strategy direct --ids "$IDS" --spec-from "$SPEC" --workers 4 --tag _lean
+python -m text2sql_agent.evaluate runs/agent_direct_spec_lean__deepseek-flash
+
+# reasoning off in every step: add --no-thinking to spec.py and --decide-no-thinking to run.py
+```
+
 - **Splits.** `splits/dev_ids.txt` holds the 180 development questions and `splits/test_ids.txt` the 320 held-out ones.
 - **Resumable.** Every step writes each question as soon as it finishes. On an API error (for example, out of credit) it stops cleanly with exit code 1, and re-running the same command continues with the missing questions.
 - **Traces.** Every model call, check, decision (with its thinking) and rewrite is saved in `traces.jsonl`.
-- **Ablations.** `run.py --no-fanout`, `--no-null-checks`, or no `--spec-from`; `spec.py --no-thinking`.
+- **Ablations.** `run.py --no-fanout`, `--no-null-checks`, `--decide-no-thinking`, or no `--spec-from`; `spec.py --no-thinking`. `spec.py --decide-once` and `--decision-lock` are experimental variants that did not beat v4 on dev.
 - **Baseline.** `python -m text2sql_agent.run --mode baseline --ids "$IDS" [--thinking]` (official BIRD prompt, one call).
 - **No-API replay.** `run.py --replay runs/<run>` replays recorded model replies with a fixed decider, and `selection.py --fake-decider A` uses a fixed decider, to test the code paths without any API call.
 
@@ -276,7 +320,8 @@ text2sql_agent/
   build_schema.py    enriched schema
   data_facts.py      [0] data facts per column: stored copies, contained values, formats (code only)
   reading_rules.py   rules for reading the question (which sentence decides what)
-  spec.py            [1] specification, with code checks on quotes, columns and values
+  spec.py            [1] specification, with code checks on quotes, columns and values (v4 flags included)
+  decision_lock.py   experimental: writes the specification in four group calls and locks settled decisions (--decision-lock)
   agent.py           [2] LangGraph agent, the three strategies, checks and settling of the final SQL
   final_checks.py    checks asked back to the agent (absent value, NULL join keys, Reading) and code padding
   edge_checks.py     the data checks (stored copy, contained value, fan-out, NULL/blank, ...)
