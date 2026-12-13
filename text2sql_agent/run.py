@@ -21,7 +21,7 @@ from pathlib import Path
 
 from langchain_core.messages import AIMessage
 
-from .common import DEFAULT_MODEL, RUNS_DIR, load_questions, make_llm
+from .common import DEFAULT_MODEL, RUNS_DIR, cached_input_tokens, load_questions, make_llm
 from .spec import parse_ids
 
 
@@ -41,7 +41,8 @@ def usage_of(messages) -> dict:
     calls = [m for m in messages if isinstance(m, AIMessage)]
     inp = sum((m.usage_metadata or {}).get("input_tokens", 0) for m in calls)
     out = sum((m.usage_metadata or {}).get("output_tokens", 0) for m in calls)
-    return {"model_calls": len(calls), "input_tokens": inp, "output_tokens": out}
+    cached = sum(cached_input_tokens(m) or 0 for m in calls)
+    return {"model_calls": len(calls), "input_tokens": inp, "cached_input_tokens": cached, "output_tokens": out}
 
 
 def dump_messages(messages) -> list[dict]:
@@ -53,6 +54,7 @@ def dump_messages(messages) -> list[dict]:
         if isinstance(m, AIMessage):
             if m.usage_metadata:
                 d["usage"] = {k: m.usage_metadata.get(k) for k in ("input_tokens", "output_tokens")}
+                d["usage"]["cached_input_tokens"] = cached_input_tokens(m)
             r = (m.additional_kwargs or {}).get("reasoning_content")
             if r:
                 d["reasoning"] = r
@@ -97,12 +99,16 @@ def main():
     ap.add_argument("--no-fanout", action="store_true", help="agent ablation: switch off the join fan-out check")
     ap.add_argument("--no-null-checks", action="store_true",
                     help="agent ablation: switch off the all-NULL output check and the half-handled NULL/blank check")
+    ap.add_argument("--decide-no-thinking", action="store_true",
+                    help="2026-12-09 ablation (user asked for the full system with thinking off everywhere): the decider "
+                         "of the generation checks runs without thinking (default: thinking)")
     ap.add_argument("--replay", help="NO API CALLS: replay the AI replies recorded in <run dir>/traces.jsonl "
                                      "(replay.ReplayLLM) with a fixed decider, to test the code paths")
     args = ap.parse_args()
     if args.mode == "agent" and not args.strategy:
         raise SystemExit("--mode agent needs --strategy direct|grain|decompose.")
-    if args.mode == "baseline" and (args.strategy or args.spec_from or args.no_fanout or args.no_null_checks):
+    if args.mode == "baseline" and (args.strategy or args.spec_from or args.no_fanout or args.no_null_checks
+                                    or args.decide_no_thinking):
         raise SystemExit("--strategy, --spec-from, --no-fanout, --no-null-checks are agent options.")
     if args.mode == "agent" and args.thinking:
         raise SystemExit("--thinking is a baseline option: SQL generation runs without thinking.")
@@ -138,7 +144,12 @@ def main():
         if missing:
             raise SystemExit(f"--spec-from: no specification for questions {missing}; build them with spec.py first.")
         questions = [{**q, "_spec_block": spec_mod.generation_block(specs[q["question_id"]]["spec"],
-                                                                     specs[q["question_id"]]["flags"])} for q in questions]
+                                                                     specs[q["question_id"]]["flags"],
+                                                                     lean=specs[q["question_id"]].get("lean", False),
+                                                                     given=specs[q["question_id"]].get("given", False)),
+                      # --follow-given record: the SQL step and its decider read with the same rules as the spec
+                      **({"_follow_given": True} if specs[q["question_id"]].get("given") else {})}
+                     for q in questions]
     print(f"{name} / {args.model}: {len(sample)} questions, {len(questions)} not run yet.")
 
     if args.replay:
@@ -146,7 +157,7 @@ def main():
         llm, decide_llm = ReplayLLM.from_run(args.replay), FixedDecider()
     else:
         llm = make_llm(args.model, thinking=args.thinking)
-        decide_llm = make_llm(args.model, thinking=True) if args.mode == "agent" else None
+        decide_llm = make_llm(args.model, thinking=not args.decide_no_thinking) if args.mode == "agent" else None
     if args.mode == "agent":
         from . import agent
         graph = agent.make_graph(llm, args.strategy, decide_llm, fanout=not args.no_fanout,

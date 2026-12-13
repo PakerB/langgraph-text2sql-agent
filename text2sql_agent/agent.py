@@ -26,9 +26,10 @@ from . import edge_checks
 from . import final_checks
 from .common import (
     FINAL_TIMEOUT_S, MAX_REVISIONS, MAX_TOOL_CALLS, RICH_SCHEMA_DIR, TOOL_TIMEOUT_S,
-    execute, extract_sql, fill_template, format_result, invoke_with_retry, message_text, official_question_block,
+    cached_input_tokens, execute, extract_sql, fill_template, format_result, invoke_with_retry, message_text,
+    official_question_block,
 )
-from .reading_rules import DATA_RULES, RANKS, WORDS
+from .reading_rules import DATA_RULES, DATA_RULES_GIVEN, RANKS, RANKS_GIVEN, WORDS, WORDS_GIVEN
 
 STRATEGIES = ("direct", "grain", "decompose")
 
@@ -56,6 +57,19 @@ How to read the question (do this first, before writing any SQL):
 Start your first reply with a "Reading:" section. In it, for each idea that two or more sources speak about (a sentence of the question, a sentence of the evidence, a column of the schema), quote the sentences whole in double quotes, give each source a rank, and follow the strongest one.
 """ + RANKS + "\n" + DATA_RULES + "\n" + WORDS + """
 If no idea has two or more sources and no data fact applies, write "Reading: nothing to settle"."""
+
+# --follow-given (spec.py, 2026-12-09, user decision): quote the sentences whole, no rank on each source; follow what
+# is given as written; ranks only when two sources contradict. RANKS_GIVEN, DATA_RULES_GIVEN, WORDS_GIVEN: a schema
+# description stands with the question and the evidence. Used when q["_follow_given"] (set by run.py from the
+# specification record); the decider (decide.PROMPT_GIVEN), settle() / fanout / null_output (_acts) and the ask-back
+# messages (final_checks._given) follow the same rules.
+_RANK_EACH = ", give each source a rank, and follow the strongest one."
+assert READING_RULES.count(_RANK_EACH) == 1 and READING_RULES.count(RANKS) == 1 and READING_RULES.count(DATA_RULES) == 1 \
+    and READING_RULES.count(WORDS) == 1
+READING_RULES_GIVEN = READING_RULES.replace(
+    _RANK_EACH, ". Follow what the question, the evidence and the schema descriptions say, as written. Only when two "
+                "of them contradict each other, rank them (below) and follow the stronger one, and say which one you "
+                "follow and why.").replace(RANKS, RANKS_GIVEN).replace(DATA_RULES, DATA_RULES_GIVEN).replace(WORDS, WORDS_GIVEN)
 
 # Facts about SQL only; what to count or keep is decided by the question, not by a rule here.
 SQL_FACTS = """
@@ -94,7 +108,8 @@ def build_prompt(q: dict, strategy: str) -> str:
     schema = (RICH_SCHEMA_DIR / f"{q['db_id']}.txt").read_text(encoding="utf-8")
     schema = annotate_semantic(schema, q["db_id"])
     prompt = fill_template(schema, official_question_block(q))
-    extra = EXTRA_INSTRUCTIONS + STRATEGY_TEXT[strategy] + READING_RULES + SQL_FACTS
+    extra = (EXTRA_INSTRUCTIONS + STRATEGY_TEXT[strategy]
+             + (READING_RULES_GIVEN if q.get("_follow_given") else READING_RULES) + SQL_FACTS)
     if q.get("_spec_block"):
         extra += q["_spec_block"]
     return prompt.replace("\n\nOutput Format:", extra + "\n\nOutput Format:", 1)
@@ -104,6 +119,25 @@ def build_prompt(q: dict, strategy: str) -> str:
 def _decide_event(kind, sql, text, a, ans):
     return {"type": kind, "sql_in": sql, "facts": text, "answer": [a], "usage": ans["usage"],
             "reasoning_chars": ans["reasoning_chars"], "reasoning": ans["reasoning"], "raw": ans["raw"]}
+
+
+def _acts(a: dict, q: dict) -> bool:
+    """A decider answer the code acts on: a verified quote, or with --follow-given also the specification item it
+    follows (decide._given_answer). guess / open / bad_* leave the default."""
+    return a["status"] == "decided" or (bool(q.get("_follow_given")) and a["status"] == "item")
+
+
+def _basis(a: dict, q: dict) -> str:
+    """What the agent is told the reading rests on: the quoted sentence (flag off: unchanged wording), or with
+    --follow-given the quote or the specification item."""
+    if q.get("_follow_given") and a["status"] == "item":
+        return f'specification item {a["item"]}: {a["item_text"]}'
+    return '"' + a.get("sentence_full", a["sentence"]) + '"'
+
+
+def _item_of(a) -> dict:
+    """Recorded with a decision when the decider followed a specification item (--follow-given only)."""
+    return {"item": a["item"]} if a and a.get("status") == "item" else {}
 
 
 def fanout_check(sql: str, q: dict, decide_llm):
@@ -123,10 +157,11 @@ def fanout_check(sql: str, q: dict, decide_llm):
     ans = decide_mod.decide(decide_llm, q, [point])
     a = ans["points"][0]
     ev = _decide_event("decide_fanout", sql, text, a, ans)
-    if a["status"] == "decided" and a["right"] == ["B"]:
-        return ("Fact from the data: " + text + " The question asks for each such row to be used once (\""
-                + a.get("sentence_full", a["sentence"]) + "\"). Rewrite the final SQL so that no row of that table is "
-                "counted, summed or averaged more than once, then reply with the final SQL in a ```sql code block."), ev
+    if _acts(a, q) and a["right"] == ["B"]:
+        return ("Fact from the data: " + text + (" What is given" if q.get("_follow_given") else " The question")
+                + " asks for each such row to be used once (" + _basis(a, q) + "). Rewrite the final SQL so that no row "
+                "of that table is counted, summed or averaged more than once, then reply with the final SQL in a ```sql "
+                "code block."), ev
     return None, ev
 
 
@@ -144,9 +179,9 @@ def null_output_check(sql: str, q: dict, decide_llm):
     ans = decide_mod.decide(decide_llm, q, [point])
     a = ans["points"][0]
     ev = _decide_event("decide_null_output", sql, text, a, ans)
-    if a["status"] == "decided" and a["right"] == ["B"]:
-        return ("Fact from the data: " + text + " The question asks for this value (\""
-                + a.get("sentence_full", a["sentence"]) + "\"). Use run_sql to find the column or table where it is "
+    if _acts(a, q) and a["right"] == ["B"]:
+        return ("Fact from the data: " + text + (" What is given" if q.get("_follow_given") else " The question")
+                + " asks for this value (" + _basis(a, q) + "). Use run_sql to find the column or table where it is "
                 "recorded for these rows, rewrite the final SQL to read it from there, then reply with the final SQL in a "
                 "```sql code block."), ev
     return None, ev
@@ -160,6 +195,8 @@ def _partial_missing_facts(sql: str, q: dict) -> list:
 
 def settle(sql: str, q: dict, decide_llm, null_checks: bool = True):
     """Returns (final sql, [rules applied], decisions, trace event).
+    --follow-given: a decider answer that follows a specification item (status "item"), or quotes a schema description,
+    acts like a quoted sentence; "guess" keeps the default below.
     - Stored copy: recomputed from its parts by default; kept as stored only if the decider picks the stored value and
       quotes a sentence of the question/evidence that asks for it. Per column.
     - Value contained in other values: kept as written by default; widened only if the decider picks the wider reading
@@ -185,16 +222,16 @@ def settle(sql: str, q: dict, decide_llm, null_checks: bool = True):
         a = decided[id(f)]
         status = a["status"] if a else "not_asked"
         if f["kind"] == "stored_copy":
-            stored = bool(a) and a["status"] == "decided" and a["right"] == ["A"]
+            stored = bool(a) and _acts(a, q) and a["right"] == ["A"]
             if stored:
                 keep.add(f["params"]["column"])
             decisions.append({"kind": "stored_copy", "column": f["params"]["column"],
                               "choice": "as stored" if stored else "computed", "status": status,
-                              "quote": a.get("sentence") if a else None})
+                              "quote": a.get("sentence") if a else None, **_item_of(a)})
         elif f["kind"] == "blank_values":
             # Decided B (NULL and blank both mean "no value"): rebuild the alternative on the current SQL (it may have
             # been widened above) and apply it.
-            both = bool(a) and a["status"] == "decided" and a["right"] == ["B"]
+            both = bool(a) and _acts(a, q) and a["right"] == ["B"]
             if both:
                 again = [g for g in _partial_missing_facts(out, q) if g["where"] == f["where"]]
                 if again and again[0]["alt_sql"] and edge_checks.run(q["db_id"], again[0]["alt_sql"]) is not None:
@@ -202,9 +239,9 @@ def settle(sql: str, q: dict, decide_llm, null_checks: bool = True):
                     broadened.append(f["where"])
             decisions.append({"kind": "blank_values", "column": f["where"],
                               "choice": "NULL and blank are both no value" if both else "as written",
-                              "status": status, "quote": a.get("sentence") if a else None})
+                              "status": status, "quote": a.get("sentence") if a else None, **_item_of(a)})
         else:
-            wide = bool(a) and a["status"] == "decided" and a["right"] == ["B"]
+            wide = bool(a) and _acts(a, q) and a["right"] == ["B"]
             if wide:
                 p = f["params"]
                 new = edge_checks.broaden_sql(out, q, p["table"], p["column"], p["value"], p["extra"])
@@ -213,7 +250,7 @@ def settle(sql: str, q: dict, decide_llm, null_checks: bool = True):
                     broadened.append(f'{p["table"]}.{p["column"]}={p["value"]!r}')
             decisions.append({"kind": "contained", "column": f["params"]["table"] + "." + f["params"]["column"],
                               "value": f["params"]["value"], "choice": "other values count" if wide else "as written",
-                              "status": status, "quote": a.get("sentence") if a else None})
+                              "status": status, "quote": a.get("sentence") if a else None, **_item_of(a)})
     done = ["broaden"] if broadened else []
     _all, touched = edge_checks.recompute_sql(out, q)
     only = set(touched) - keep
@@ -264,7 +301,7 @@ def make_graph(llm, strategy: str, decide_llm, fanout: bool = True, null_checks:
     def _llm_event(reply, t0, forced_final):
         u = reply.usage_metadata or {}
         return {"type": "llm", "seconds": round(time.time() - t0, 2), "input_tokens": u.get("input_tokens", 0),
-                "output_tokens": u.get("output_tokens", 0),
+                "cached_input_tokens": cached_input_tokens(reply), "output_tokens": u.get("output_tokens", 0),
                 "reasoning_chars": len((reply.additional_kwargs or {}).get("reasoning_content") or ""),
                 "tool_calls": len(reply.tool_calls or []), "forced_final": forced_final}
 
@@ -327,7 +364,7 @@ def make_graph(llm, strategy: str, decide_llm, fanout: bool = True, null_checks:
             # Every kind found and not asked before goes into ONE message, numbered in this fixed order.
             q = state["question"]
             reading = final_checks.reading_text(state["messages"])
-            found = [("reading", final_checks.reading_problem(reading)), ("absent", final_checks.absent_problem(sql, q)),
+            found = [("reading", final_checks.reading_problem(reading, q)), ("absent", final_checks.absent_problem(sql, q)),
                      ("null", final_checks.null_problem(sql, q))]
             if fanout and "fanout" not in asked:
                 p_fan, ev = fanout_check(sql, q, decide_llm)

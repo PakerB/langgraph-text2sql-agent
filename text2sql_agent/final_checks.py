@@ -101,10 +101,13 @@ def reading_text(messages) -> str:
     return ""
 
 
-def reading_problem(reading: str):
+def reading_problem(reading: str, q: dict = None):
     if not reading:
+        # --follow-given: sources are ranked only where two of them contradict each other (agent.READING_RULES_GIVEN).
+        ranked = ("ranked only where two of them contradict each other" if (q or {}).get("_follow_given")
+                  else "ranked")
         return ('Your replies have no "Reading:" section. Write it now as described in "How to read the question" '
-                "(ideas with two or more sources, quoted whole, ranked; the data facts you use), then reply with the "
+                f"(ideas with two or more sources, quoted whole, {ranked}; the data facts you use), then reply with the "
                 "final SQL in a ```sql code block.")
     return None
 
@@ -163,13 +166,25 @@ def absent_values(sql: str, db_id: str) -> list:
     return sorted(set(out))
 
 
+def _given(msg: str, q: dict) -> str:
+    """--follow-given (q["_follow_given"]): what decides is the question, the evidence and the schema descriptions, and
+    an item of the specification that decides the point is followed (the rules the SQL step got). Flag off: unchanged."""
+    if not q.get("_follow_given"):
+        return msg
+    for old in ("decide from the question.", "Decide from the question whether"):
+        if old in msg:
+            new = old.replace("from the question", "from what the question, the evidence and the schema descriptions say")
+            return msg.replace(old, new, 1) + " If an item of the specification decides this, follow that item."
+    raise AssertionError(msg)
+
+
 def absent_problem(sql: str, q: dict):
     hits = absent_values(sql, q["db_id"])
     if not hits:
         return None
-    return ("Fact from the data: " + "; ".join(f"the value {v!r} does not occur in column {c}" for c, v in hits[:4])
-            + ", so that condition matches no row. Check how the value is stored (run_sql) and decide from the question. "
-              "If the condition is right, keep it.")
+    return _given(("Fact from the data: " + "; ".join(f"the value {v!r} does not occur in column {c}" for c, v in hits[:4])
+                   + ", so that condition matches no row. Check how the value is stored (run_sql) and decide from the "
+                     "question. If the condition is right, keep it."), q)
 
 
 def _neg_column(node):
@@ -233,7 +248,7 @@ def null_problem(sql: str, q: dict):
         alt = None
     if not alt:
         return None
-    return ("Your final SQL excludes something with a condition on a joined table, but the join key has NULL values, "
-            "so the INNER JOIN also drops rows that have no linked value at all. Decide from the question whether rows "
-            "with no linked value should be kept, then reply with the final SQL in a ```sql code block. "
-            "If your SQL is right, reply with the same SQL again.")
+    return _given(("Your final SQL excludes something with a condition on a joined table, but the join key has NULL "
+                   "values, so the INNER JOIN also drops rows that have no linked value at all. Decide from the question "
+                   "whether rows with no linked value should be kept, then reply with the final SQL in a ```sql code "
+                   "block. If your SQL is right, reply with the same SQL again."), q)

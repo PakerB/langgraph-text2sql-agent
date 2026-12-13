@@ -87,6 +87,17 @@ def _cell(v) -> str:
     return s if len(s) <= MAX_CELL_CHARS else s[:MAX_CELL_CHARS] + "...'"
 
 
+def cached_input_tokens(msg):
+    """Input tokens served from the provider's prefix cache for one model reply, or None when the reply does not say.
+    langchain-openai fills usage_metadata.input_token_details.cache_read from prompt_tokens_details.cached_tokens;
+    DeepSeek also returns its own field prompt_cache_hit_tokens. Logging only: never changes behaviour."""
+    details = (getattr(msg, "usage_metadata", None) or {}).get("input_token_details") or {}
+    if details.get("cache_read") is not None:
+        return details["cache_read"]
+    usage = (getattr(msg, "response_metadata", None) or {}).get("token_usage") or {}
+    return usage.get("prompt_cache_hit_tokens")
+
+
 def format_result(cols, rows, has_more, error) -> str:
     """Render a query result as text for the model."""
     if error:
@@ -229,12 +240,13 @@ def _thinking_class():
     return _THINKING_CLS
 
 
-def make_llm(model: str, thinking: bool = False):
+def make_llm(model: str, thinking: bool = False, effort: str | None = None):
     """Create the chat model from its name.
 
     - "deepseek-*": OpenAI-compatible API. thinking=False for SQL generation; thinking=True for the specification
       and the decider (it uses the subclass above, so thinking also works with tool calls).
       No per-minute limit, so no rate limiter.
+      effort (DeepSeek "reasoning_effort": low/high/max; API default high) is sent only when given.
     - otherwise Gemini via langchain-google-genai (thinking is ignored). The native client is required for tool calling:
       Gemini returns a thought signature with each function call that must be sent back on the next turn.
     """
@@ -248,7 +260,8 @@ def make_llm(model: str, thinking: bool = False):
             temperature=0,
             max_retries=2,
             timeout=300 if thinking else 120,
-            extra_body={"thinking": {"type": "enabled" if thinking else "disabled"}},
+            extra_body={"thinking": {"type": "enabled" if thinking else "disabled"},
+                        **({"reasoning_effort": effort} if effort else {})},
         )
 
     from langchain_core.rate_limiters import InMemoryRateLimiter
@@ -270,6 +283,22 @@ def make_llm(model: str, thinking: bool = False):
 def official_question_block(q: dict) -> str:
     """Evidence, a newline, then the question (question only when there is no evidence)."""
     return (q["evidence"] + "\n" if q.get("evidence") else "") + q["question"]
+
+
+def column_descriptions(schema: str) -> dict:
+    """{(table, column) lowercased: description} from a schema text: the text after "--" on each column line, without
+    the "data facts" that code appends (--follow-given: a schema description is a source given by the task)."""
+    out, table = {}, None
+    for line in schema.split("\n"):
+        m = re.match(r"CREATE TABLE `(.+)` \(", line)
+        if m:
+            table = m.group(1).lower()
+            continue
+        m = re.match(r"    `(.+?)` ", line)
+        if m and table:
+            desc = line.split(" -- ", 1)[1] if " -- " in line else ""
+            out[(table, m.group(1).lower())] = desc.split("; data facts:", 1)[0]
+    return out
 
 
 def fill_template(schema: str, question_block: str) -> str:
